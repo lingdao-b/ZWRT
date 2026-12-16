@@ -1,0 +1,185 @@
+name: Build ZWRT Next G7615V2
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: '编译成功后创建 Release'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-next-g7615v2
+  cancel-in-progress: false
+
+jobs:
+  build-next-g7615v2:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    env:
+      DEVICE: zte_g7615v2
+      BUILD_DIR: /mnt/wrt
+      TZ: Asia/Shanghai
+      UPSTREAM_REPO: https://github.com/fxfall/ZWRT.git
+      UPSTREAM_REF: next
+    steps:
+      - name: 准备 /mnt 编译盘
+        run: |
+          set -euo pipefail
+          sudo mkdir -p "$BUILD_DIR"
+          sudo chown -R "$USER:$USER" "$BUILD_DIR"
+          df -h / /mnt
+
+      - name: 安装编译依赖
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -e
+          sudo apt-get -yqq update
+          sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.org/init_build_environment.sh)'
+          sudo apt-get -yqq install dos2unix file zstd
+          sudo timedatectl set-timezone Asia/Shanghai
+
+      - name: 拉取 fxfall/ZWRT next 源码到 /mnt
+        run: |
+          set -euo pipefail
+          rm -rf "$BUILD_DIR/repo"
+          git clone --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_REPO" "$BUILD_DIR/repo"
+          cd "$BUILD_DIR/repo"
+          git log -1 --pretty='commit: %H%nsubject: %s%ndate: %ci'
+
+      - name: 恢复 dl 下载缓存
+        uses: actions/cache@v4
+        with:
+          path: /mnt/wrt/repo/dl
+          key: dl-zte_g7615v2-${{ github.run_id }}
+          restore-keys: |
+            dl-zte_g7615v2-
+
+      - name: 更新 feeds
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 写入基础配置并锁定机型
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          EOF
+          make defconfig
+          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::机型 ${DEVICE} 未生效"; exit 1; }
+          echo "[OK] 机型: ${DEVICE}，默认包 $(grep -c '^CONFIG_PACKAGE_.*=y' .config) 个"
+
+      - name: 写入版本号（含编译日期）
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          STAMP=$(date +%y%m%d-%H%M)
+          BASE=$(grep -m1 '^CONFIG_VERSION_NUMBER=' .config | cut -d= -f2- | tr -d '"' || true)
+          if [ -z "$BASE" ]; then
+            BASE=$(sed -n 's/^VERSION_NUMBER:=\$(if \$(VERSION_NUMBER),\$(VERSION_NUMBER),\([^)]*\))/\1/p' include/version.mk | head -1)
+          fi
+          [ -n "$BASE" ] || BASE=SNAPSHOT
+          VERSION="${BASE}-${STAMP}"
+          sed -i '/^CONFIG_VERSION_NUMBER=/d; /^CONFIG_VERSION_FILENAMES=/d' .config
+          printf 'CONFIG_VERSION_NUMBER="%s"\nCONFIG_VERSION_FILENAMES=y\n' "$VERSION" >> .config
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "[OK] 固件版本号 = ${VERSION}"
+
+      - name: 下载源码包
+        run: |
+          cd "$BUILD_DIR/repo"
+          make download -j"$(nproc)" || make download -j1 V=s
+
+      - name: 编译固件
+        run: |
+          set -o pipefail
+          cd "$BUILD_DIR/repo"
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: 输出编译信息
+        if: always()
+        run: |
+          cd "$BUILD_DIR/repo"
+          echo "=== df -h ==="; df -h / /mnt || true
+          echo "=== 产物 ==="; find bin/targets/zte/zx279133 -maxdepth 1 -type f -printf '%s\t%p\n' 2>/dev/null | sort -n || true
+
+      - name: 收集产物
+        id: collect
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          OUT="bin/targets/zte/zx279133"
+          ls -lh "$OUT" || true
+          mkdir -p upload
+          shopt -s nullglob
+          files=("$OUT"/*.bin "$OUT"/*.itb)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::未找到固件产物"; exit 1
+          fi
+          cp -v "${files[@]}" upload/
+          ( cd upload && sha256sum * > sha256sums.txt )
+          ls -lh upload
+          echo "date=$(date +%y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
+          echo "time_human=$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M')" >> "$GITHUB_OUTPUT"
+
+      - name: 生成发布说明
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          grep '^CONFIG_PACKAGE_.*=y' .config | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort > upload/packages-${DEVICE}.txt
+          {
+            echo "## ZWRT Next v3.0 固件 · ${DEVICE}"
+            echo
+            echo "| 项目 | 值 |"
+            echo "|---|---|"
+            echo "| 机型 | \`${DEVICE}\` |"
+            echo "| 分支 | \`fxfall/ZWRT@next\`（\`$(git rev-parse --short HEAD)\`） |"
+            echo "| 固件版本 | \`${VERSION}\` |"
+            echo "| 编译时间 | \`${{ steps.collect.outputs.time_human }}\` |"
+            echo "| 触发方式 | 手动触发（run #${GITHUB_RUN_NUMBER}，仓库 ${GITHUB_REPOSITORY}） |"
+            echo
+            echo "### 产物说明"
+            echo
+            for f in upload/*.bin upload/*.itb; do
+              [ -f "$f" ] || continue
+              case "$(basename "$f")" in
+                *squashfs-sysupgrade.bin) echo "- \`$(basename "$f")\`：系统内升级用（sysupgrade）" ;;
+                *initramfs.itb)          echo "- \`$(basename "$f")\`：U-Boot / 救砖用（initramfs）" ;;
+                *)                       echo "- \`$(basename "$f")\`" ;;
+              esac
+            done
+            echo
+            echo "刷机有风险，务必确认机型匹配；刷前先备份配置并保留原厂固件备份。"
+          } > upload/release-notes.md
+          cat upload/release-notes.md
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZWRT-Next-${DEVICE}-${{ github.run_number }}
+          path: /mnt/wrt/repo/upload/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 创建 Release
+        if: ${{ inputs.release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          make_latest: true
+          tag_name: zte_g7615v2-next-${{ steps.collect.outputs.date }}
+          name: ZWRT Next v3.0 · zte_g7615v2 · ${{ steps.collect.outputs.date }}
+          files: /mnt/wrt/repo/upload/*
+          fail_on_unmatched_files: true
+          body_path: /mnt/wrt/repo/upload/release-notes.md
