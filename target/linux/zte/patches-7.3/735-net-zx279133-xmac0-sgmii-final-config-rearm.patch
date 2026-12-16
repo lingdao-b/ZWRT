@@ -37,8 +37,6 @@ failure.
 +
  	ret = zx279133_xmac_post_uni_rearm(eth, "sgmii");
  	if (ret)
-
-
  		goto out_restore_gate;
 @@ -765,6 +778,30 @@ static int zx279133_xmac_sgmii_init(struct zx279133_eth *eth, int speed,
  		goto out_restore_gate;
