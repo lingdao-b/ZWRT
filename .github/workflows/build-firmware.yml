@@ -20,6 +20,10 @@ on:
         description: 'ZTE G7615 V1（ZX279132 光猫，project-132SG）'
         type: boolean
         default: false
+      dev_zte_g7615v2:
+        description: 'ZTE ZXHN G7615V2 (ZX279133, vid=77, 16M kernel + 216M UBI)'
+        type: boolean
+        default: false
       dev_zte_f7005mv3:
         description: 'ZTE F7005MV3（ZX279133 光猫）'
         type: boolean
@@ -67,6 +71,7 @@ jobs:
           D5: ${{ inputs.dev_zte_zxslc-sr1010 }}
           D6: ${{ inputs.dev_zte_zxslc-sr1010-max }}
         run: |
+        D7: ${{ inputs.dev_zte_g7615v2 }}
           set -euo pipefail
           list=""
           [ "$D1" = "true" ] && list="$list star_sg350h"
@@ -77,6 +82,7 @@ jobs:
           [ "$D6" = "true" ] && list="$list zte_zxslc-sr1010-max"
           # 定时触发时 inputs 全空 → 默认两台
           if [ -z "$(echo "$list" | tr -d ' ')" ]; then
+          [ "$D7" = "true" ] && list="$list zte_g7615v2"
             list="star_sg350h zte_g7615av5"
           fi
           json=$(printf '%s\n' $list | python3 -c 'import sys,json; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
