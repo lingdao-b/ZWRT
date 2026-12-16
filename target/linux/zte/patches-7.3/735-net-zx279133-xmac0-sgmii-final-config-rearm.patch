@@ -1,0 +1,73 @@
+From: lingdao-b <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: apply final SGMII config before Uni-SerDes rearm
+
+On ZX279133 XMAC0, zx279133_xmac_sgmii_init() used to re-arm Uni-SerDes
+while XPCS VEND2 still contained the intermediate fixed 1G/full image from
+zx279133_xpcs_sgmii_quirk().  The negotiated speed/duplex and in-band AN
+polarity were only written after the re-arm, so the link check and SerDes
+training ran against stale XPCS settings.  A later VEND2 rewrite could also
+drop the link again without another synchronization attempt.
+
+Apply the final VEND2 image before the first re-arm, retain the post-SOPC
+rewrite needed by this hardware, and run the post-rearm helper once more
+afterwards.  Its 0x84 fast path makes the second call a no-op on a healthy
+link; if the final rewrite dropped the link, it performs one bounded re-arm
+with the final settings in place.  Add a single final-state diagnostic so
+field reports can distinguish an XPCS failure from a later SOPC/datapath
+failure.
+
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -737,6 +737,19 @@ static int zx279133_xmac_sgmii_init(struct zx279133_eth *eth, int speed,
+ 
+ 	zx279133_xmac_program(eth, speed_code, duplex);
+ 
++	/*
++	 * Do not train/check Uni-SerDes against the intermediate 1G/full
++	 * image installed by zx279133_xpcs_sgmii_quirk().  The negotiated
++	 * speed, duplex and in-band AN polarity must be final before re-arm.
++	 */
++	ret = zx279133_xpcs_apply_sgmii_vend2(eth, speed, duplex, sgmii_an);
++	if (ret) {
++		dev_err(eth->dev,
++			"failed to apply final SGMII XPCS config before rearm: %d\n",
++			ret);
++		goto out_restore_gate;
++	}
++
+ 	ret = zx279133_xmac_post_uni_rearm(eth, "sgmii");
+ 	if (ret)
+
+
+ 		goto out_restore_gate;
+@@ -765,6 +778,30 @@ static int zx279133_xmac_sgmii_init(struct zx279133_eth *eth, int speed,
+ 		goto out_restore_gate;
+ 	}
+ 
++	if (!eth->is_zx279132 && eth->primary_xmac_index == 0 &&
++	    !eth->zx201_tagging) {
++		/*
++		 * Re-applying VEND2 after XMAC/SOPC can itself disturb XPCS0.
++		 * Check 0x84 once more: healthy links take the zero-bounce fast
++		 * path, otherwise do one bounded re-arm with final settings.
++		 */
++		ret = zx279133_xmac_post_uni_rearm(eth, "sgmii-final");
++		if (ret) {
++			zx279133_xmac_set_enabled(eth, false);
++			writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
++			goto out_restore_gate;
++		}
++
++		dev_info(eth->dev,
++			 "XMAC0 SGMII final: speed=%d duplex=%d inband=%u 0x84=%#x vend2 bmcr=%#x dig1=%#x an_ctrl=%#x\n",
++			 speed, duplex, sgmii_an, readl(eth->base + 0x84),
++			 zx279133_xpcs_read(eth, MDIO_MMD_VEND2, MII_BMCR),
++			 zx279133_xpcs_read(eth, MDIO_MMD_VEND2,
++					    ZX279133_XPCS_VR_MII_DIG_CTRL1),
++			 zx279133_xpcs_read(eth, MDIO_MMD_VEND2,
++					    ZX279133_XPCS_VR_MII_AN_CTRL));
++	}
++
+ 	ret = 0;
+ 
+ out_restore_gate:
