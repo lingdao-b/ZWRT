@@ -1,0 +1,498 @@
+name: Build ZWRT Next G7615V2 (OpenClash)
+
+# 用法：把本文件放到 lingdao-b/ZWRT 的 .github/workflows/ 下（master 分支），
+# 在 Actions 页面选 “Build ZWRT Next G7615V2 (OpenClash)” -> Run workflow。
+#
+# 相比原来的 build-next.yml，本工作流会：
+#   1. 拉取 fxfall/ZWRT next 最新源码（含 FTTR 下行光口 DTS、TPROXY 内核配置）
+#   2. 把 vernesong/OpenClash 的 luci-app-openclash 源码包一起编进固件
+#   3. 固化 ZWRT 定制文件：DNS 熔断脚本 + 自启服务 + 默认 UCI + 验收脚本 + watchdog 补丁
+#   4. 可选把 mihomo Meta 内核打包进固件（/etc/openclash/core/clash_meta）
+#   5. 编译产物上传 Artifact 并创建 Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: '编译成功后创建 Release'
+        type: boolean
+        default: true
+      openclash_ref:
+        description: 'OpenClash 源码 ref（分支/tag/commit，默认 master）'
+        type: string
+        default: 'master'
+      embed_core:
+        description: '把 mihomo Meta 内核打包进固件（/etc/openclash/core/clash_meta）'
+        type: boolean
+        default: true
+      mihomo_version:
+        description: 'mihomo 版本（如 v1.19.35；留空自动取最新）'
+        type: string
+        default: 'v1.19.35'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-next-g7615v2-openclash
+  cancel-in-progress: false
+
+jobs:
+  build-next-g7615v2-openclash:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    env:
+      DEVICE: zte_g7615v2
+      BUILD_DIR: /mnt/wrt
+      TZ: Asia/Shanghai
+      UPSTREAM_REPO: https://github.com/fxfall/ZWRT.git
+      UPSTREAM_REF: next
+      OPENCLASH_REPO: https://github.com/vernesong/OpenClash.git
+      MIHOMO_EMBEDDED: "未内置"
+    steps:
+      - name: 准备 /mnt 编译盘
+        run: |
+          set -euo pipefail
+          sudo mkdir -p "$BUILD_DIR"
+          sudo chown -R "$USER:$USER" "$BUILD_DIR"
+          df -h / /mnt
+
+      - name: 安装编译依赖
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -e
+          sudo apt-get -yqq update
+          sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.org/init_build_environment.sh)'
+          sudo apt-get -yqq install dos2unix file zstd
+          sudo timedatectl set-timezone Asia/Shanghai
+
+      - name: 拉取 fxfall/ZWRT next 源码到 /mnt
+        run: |
+          set -euo pipefail
+          rm -rf "$BUILD_DIR/repo"
+          git clone --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_REPO" "$BUILD_DIR/repo"
+          cd "$BUILD_DIR/repo"
+          git log -1 --pretty='commit: %H%nsubject: %s%ndate: %ci'
+
+      - name: 拉取 OpenClash 源码包到 package/
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/OpenClash
+          git clone --depth 1 --branch "${{ inputs.openclash_ref }}" "$OPENCLASH_REPO" /tmp/OpenClash
+          cp -a /tmp/OpenClash/luci-app-openclash "$BUILD_DIR/repo/package/luci-app-openclash"
+          ls -la "$BUILD_DIR/repo/package/luci-app-openclash"
+          grep -m1 '^PKG_VERSION' "$BUILD_DIR/repo/package/luci-app-openclash/Makefile"
+
+      - name: 生成 ZWRT 定制文件（DNS 熔断 / 默认配置 / 验收脚本 / watchdog 补丁）
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          mkdir -p files/usr/sbin files/etc/init.d files/etc/uci-defaults
+
+          # 1) DNS 熔断脚本：clash 挂掉时把 dnsmasq 上游切回公共 DNS，恢复后自动切回
+          cat > files/usr/sbin/openclash-dns-failover.sh <<'EOF'
+          #!/bin/sh
+          # openclash-dns-failover.sh
+          # ZWRT / G7615V2 DNS circuit breaker for OpenClash.
+          #
+          # Normal state : dnsmasq upstream = 127.0.0.1#<dns_port> (clash fake-ip DNS)
+          # Fail state   : clash core missing / DNS port not listening / API dead
+          #                -> switch dnsmasq upstream to public DNS (223.5.5.5, 119.29.29.29)
+          #                   so the LAN (and the router itself) keeps resolving names.
+          # Recovery     : as soon as the clash core answers again, restore dnsmasq -> 127.0.0.1#<dns_port>.
+          LOG=/tmp/openclash_dns_failover.log
+          PUBLIC_DNS="223.5.5.5 119.29.29.29"
+          CHECK_INTERVAL=10
+          FAIL_THRESHOLD=2
+          fail_count=0
+
+          log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
+          opt() { uci -q get "openclash.config.$1"; }
+
+          dns_port() { p=$(opt dns_port); [ -n "$p" ] && echo "$p" || echo 7874; }
+          cn_port()  { p=$(opt cn_port);  [ -n "$p" ] && echo "$p" || echo 9090; }
+
+          clash_healthy() {
+              pidof clash >/dev/null 2>&1 || return 1
+              netstat -lnt 2>/dev/null | grep -q ":$(dns_port) " || return 1
+              pw=$(opt dashboard_password)
+              curl -s -m 2 -H "Authorization: Bearer $pw" "http://127.0.0.1:$(cn_port)/version" 2>/dev/null | grep -q '"version"' || return 1
+              return 0
+          }
+
+          current_server() { uci -q get dhcp.@dnsmasq[0].server 2>/dev/null; }
+
+          apply_dnsmasq() {
+              # $1 = "fallback" | "proxy"
+              uci -q del dhcp.@dnsmasq[0].server
+              uci -q delete dhcp.@dnsmasq[0].resolvfile
+              uci -q set dhcp.@dnsmasq[0].noresolv=1
+              uci -q set dhcp.@dnsmasq[0].localuse=1
+              if [ "$1" = "fallback" ]; then
+                  for s in $PUBLIC_DNS; do uci -q add_list dhcp.@dnsmasq[0].server="$s"; done
+                  uci -q set dhcp.@dnsmasq[0].cachesize=8000
+              else
+                  uci -q add_list dhcp.@dnsmasq[0].server="127.0.0.1#$(dns_port)"
+                  uci -q set dhcp.@dnsmasq[0].cachesize=0
+              fi
+              uci -q commit dhcp
+              /etc/init.d/dnsmasq restart >/dev/null 2>&1
+          }
+
+          # give the boot sequence / OpenClash init time to come up first
+          sleep 15
+
+          while :; do
+              if clash_healthy; then
+                  fail_count=0
+                  if ! current_server | grep -q "127.0.0.1#$(dns_port)"; then
+                      if [ "$(opt enable)" = "1" ] && [ "$(opt enable_redirect_dns)" = "1" ]; then
+                          apply_dnsmasq proxy
+                          log "OpenClash DNS healthy -> dnsmasq upstream restored to 127.0.0.1#$(dns_port)"
+                      fi
+                  fi
+              else
+                  fail_count=$((fail_count + 1))
+                  if [ "$fail_count" -ge "$FAIL_THRESHOLD" ] && ! current_server | grep -q "223.5.5.5"; then
+                      apply_dnsmasq fallback
+                      log "OpenClash DNS unhealthy -> dnsmasq upstream switched to public DNS: $PUBLIC_DNS"
+                  fi
+              fi
+              sleep "$CHECK_INTERVAL"
+          done
+          EOF
+
+          cat > files/etc/init.d/openclash-dns-failover <<'EOF'
+          #!/bin/sh /etc/rc.common
+          # OpenClash DNS circuit breaker (see /usr/sbin/openclash-dns-failover.sh)
+          USE_PROCD=1
+          START=99
+          STOP=10
+
+          start_service() {
+              procd_open_instance
+              procd_set_param command /bin/sh /usr/sbin/openclash-dns-failover.sh
+              procd_set_param respawn 3600 5 5
+              procd_set_param stdout 0
+              procd_set_param stderr 0
+              procd_close_instance
+          }
+          EOF
+
+          # 2) 首次启动默认参数：TUN + fake-ip + 混合栈、DNS 劫持、国内 IP 直连、走代理流量 IPv4-only
+          #    首次刷机默认 enable=0，导入订阅后在 LuCI 勾选启用即可；sysupgrade 保留配置升级时不会覆盖已有设置。
+          cat > files/etc/uci-defaults/97-openclash-zwrt-defaults <<'EOF'
+          #!/bin/sh
+          uci -q set openclash.config.enable=0
+          uci -q set openclash.config.en_mode='fake-ip-tun'
+          uci -q set openclash.config.operation_mode='fake-ip-tun'
+          uci -q set openclash.config.stack_type='mixed'
+          uci -q set openclash.config.enable_redirect_dns=1
+          uci -q set openclash.config.china_ip_route=1
+          uci -q set openclash.config.ipv6_enable=0
+          uci -q set openclash.config.ipv6_dns=0
+          uci -q commit openclash
+          exit 0
+          EOF
+
+          cat > files/etc/uci-defaults/98-openclash-dns-failover <<'EOF'
+          #!/bin/sh
+          [ -x /etc/init.d/openclash-dns-failover ] && /etc/init.d/openclash-dns-failover enable
+          exit 0
+          EOF
+
+          # 3) 一键验收脚本（刷机后 SSH 执行 sh /usr/sbin/openclash-check.sh）
+          cat > files/usr/sbin/openclash-check.sh <<'EOF'
+          #!/bin/sh
+          # OpenClash / TPROXY readiness check for ZWRT G7615V2
+          echo "===== 1. TPROXY kernel modules ====="
+          for m in nft_tproxy nf_tproxy_core nf_tproxy_ipv4 nf_tproxy_ipv6 xt_TPROXY nft_socket xt_socket sch_ingress clsact; do
+              if lsmod | grep -q "^$m " || modprobe -n "$m" >/dev/null 2>&1; then
+                  echo "  $m: OK"
+              else
+                  echo "  $m: MISSING"
+              fi
+          done
+          echo "===== 2. userland tools ====="
+          for t in tc iptables nft ip ruby curl; do
+              printf "  %-10s " "$t"
+              command -v "$t" || echo "MISSING"
+          done
+          echo "===== 3. ruby encoding ====="
+          ruby -e 'puts "  ASCII_8BIT=" + Encoding::ASCII_8BIT.name + "  BINARY=" + Encoding::BINARY.name + "  UTF_8=" + Encoding::UTF_8.name' 2>&1
+          echo "===== 4. openclash service ====="
+          /etc/init.d/openclash status 2>&1 | head -1
+          echo "  clash pid: $(pidof clash)"
+          echo "  utun: $(ip -br link show utun 2>/dev/null | awk '{print $2}')"
+          echo "  ip rule: $(ip rule show 2>/dev/null | grep 354)"
+          echo "  dnsmasq upstream: $(uci -q get dhcp.@dnsmasq[0].server)"
+          echo "  nft openclash rules: $(nft list ruleset 2>/dev/null | grep -c openclash) lines"
+          echo "===== 5. DNS checks ====="
+          echo "  A www.google.com -> $(nslookup www.google.com 127.0.0.1 2>/dev/null | awk '/^Address: /{print $2}' | tail -1)"
+          echo "  A www.youtube.com -> $(nslookup www.youtube.com 127.0.0.1 2>/dev/null | awk '/^Address: /{print $2}' | tail -1)"
+          echo "  AAAA www.google.com -> $(nslookup -type=AAAA www.google.com 127.0.0.1 2>/dev/null | grep -c 'Address: .*:') IPv6 answer(s)"
+          echo "===== 6. DNS failover watchdog ====="
+          pgrep -af openclash-dns-failover | head -1
+          tail -3 /tmp/openclash_dns_failover.log 2>/dev/null
+          echo "===== 7. FTTR port ====="
+          ip link show fttr0 2>/dev/null | head -1 || echo "  fttr0: not present (needs DTS rebuild)"
+          echo "===== 8. embedded core ====="
+          ls -la /etc/openclash/core/ 2>/dev/null
+          /etc/openclash/core/clash_meta -v 2>/dev/null | head -1 || true
+          EOF
+
+          chmod 755 files/usr/sbin/openclash-dns-failover.sh files/usr/sbin/openclash-check.sh \
+            files/etc/init.d/openclash-dns-failover files/etc/uci-defaults/97-openclash-zwrt-defaults \
+            files/etc/uci-defaults/98-openclash-dns-failover
+
+          # 4) 给 OpenClash watchdog 打补丁：clash 不在时不再强制把 dnsmasq 拉回 7874（避免和熔断脚本打架）
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("package/luci-app-openclash/root/usr/share/openclash/openclash_watchdog.sh")
+          s = p.read_text(encoding="utf-8")
+          old = '## DNS转发劫持\n   if [ "$enable_redirect_dns" = "1" ]; then\n'
+          new = ('## DNS转发劫持\n'
+                 '   # ZWRT: keep dnsmasq on the failover upstream while the core/DNS port is down\n'
+                 '   if [ "$enable_redirect_dns" = "1" ] && [ -n "$(pidof clash)" ] && [ -n "$(netstat -lnt 2>/dev/null | grep ":$dns_port ")" ]; then\n')
+          if old not in s:
+              raise SystemExit("::error::watchdog 补丁模式未匹配，OpenClash 上游可能已变更，请检查 openclash_watchdog.sh 的 DNS转发劫持 段")
+          p.write_text(s.replace(old, new), encoding="utf-8")
+          print("watchdog patched")
+          PY
+
+          # 5) 本地语法自检
+          for f in files/usr/sbin/openclash-dns-failover.sh files/usr/sbin/openclash-check.sh \
+                   files/etc/init.d/openclash-dns-failover files/etc/uci-defaults/97-openclash-zwrt-defaults \
+                   files/etc/uci-defaults/98-openclash-dns-failover; do
+            sh -n "$f" && echo "[syntax OK] $f"
+          done
+          grep -q "ZWRT: keep dnsmasq" package/luci-app-openclash/root/usr/share/openclash/openclash_watchdog.sh
+          echo "[OK] 定制文件生成完毕"
+          find files -type f | sort
+
+      - name: 打包 mihomo Meta 内核到固件
+        if: ${{ inputs.embed_core }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          VER="${{ inputs.mihomo_version }}"
+          if [ -z "$VER" ]; then
+            VER=$(curl -fsSL -m 30 https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | python3 -c "import sys,json;print(json.load(sys.stdin)['tag_name'])")
+          fi
+          URL="https://github.com/MetaCubeX/mihomo/releases/download/${VER}/mihomo-linux-arm64-${VER}.gz"
+          echo "下载 mihomo ${VER}: ${URL}"
+          mkdir -p files/etc/openclash/core
+          if ! curl -fL -m 600 --retry 3 -o /tmp/mihomo.gz "$URL"; then
+            echo "::warning::mihomo ${VER} 下载失败，固件将不内置内核（刷机后在 OpenClash 页面更新内核即可）"
+            rm -f files/etc/openclash/core/clash_meta /tmp/mihomo.gz
+            exit 0
+          fi
+          gunzip -c /tmp/mihomo.gz > files/etc/openclash/core/clash_meta
+          chmod 755 files/etc/openclash/core/clash_meta
+          SIZE=$(stat -c%s files/etc/openclash/core/clash_meta)
+          echo "core size: $SIZE bytes"
+          if [ "$SIZE" -lt 10000000 ]; then
+            echo "::warning::mihomo 内核体积异常（${SIZE}），已放弃内置"
+            rm -f files/etc/openclash/core/clash_meta
+            exit 0
+          fi
+          file files/etc/openclash/core/clash_meta
+          echo "MIHOMO_EMBEDDED=${VER}" >> "$GITHUB_ENV"
+          echo "[OK] 已内置 mihomo ${VER}"
+
+      - name: 恢复 dl 下载缓存
+        uses: actions/cache@v4
+        with:
+          path: /mnt/wrt/repo/dl
+          key: dl-zte_g7615v2-openclash-${{ github.run_id }}
+          restore-keys: |
+            dl-zte_g7615v2-openclash-
+            dl-zte_g7615v2-
+
+      - name: 更新 feeds
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 写入基础配置并锁定机型 + OpenClash/TPROXY 包
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_PACKAGE_luci-app-openclash=y
+          CONFIG_PACKAGE_luci-compat=y
+          CONFIG_PACKAGE_ruby=y
+          CONFIG_PACKAGE_ruby-enc=y
+          CONFIG_PACKAGE_ruby-yaml=y
+          CONFIG_PACKAGE_dnsmasq-full=y
+          CONFIG_PACKAGE_bash=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_ca-bundle=y
+          CONFIG_PACKAGE_ip-full=y
+          CONFIG_PACKAGE_unzip=y
+          CONFIG_PACKAGE_kmod-nft-tproxy=y
+          CONFIG_PACKAGE_kmod-nft-socket=y
+          CONFIG_PACKAGE_kmod-nf-tproxy=y
+          CONFIG_PACKAGE_kmod-nf-socket=y
+          CONFIG_PACKAGE_kmod-ipt-tproxy=y
+          CONFIG_PACKAGE_kmod-ipt-socket=y
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_kmod-inet-diag=y
+          CONFIG_PACKAGE_kmod-sched-core=y
+          CONFIG_PACKAGE_tc-full=y
+          CONFIG_PACKAGE_iptables-nft=y
+          CONFIG_PACKAGE_iptables-mod-tproxy=y
+          CONFIG_PACKAGE_iptables-mod-socket=y
+          EOF
+          make defconfig
+          missing=""
+          for sym in \
+            CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE} \
+            CONFIG_PACKAGE_luci-app-openclash \
+            CONFIG_PACKAGE_luci-compat \
+            CONFIG_PACKAGE_ruby \
+            CONFIG_PACKAGE_ruby-enc \
+            CONFIG_PACKAGE_ruby-yaml \
+            CONFIG_PACKAGE_dnsmasq-full \
+            CONFIG_PACKAGE_kmod-nft-tproxy \
+            CONFIG_PACKAGE_kmod-nft-socket \
+            CONFIG_PACKAGE_kmod-nf-tproxy \
+            CONFIG_PACKAGE_kmod-nf-socket \
+            CONFIG_PACKAGE_kmod-ipt-tproxy \
+            CONFIG_PACKAGE_kmod-ipt-socket \
+            CONFIG_PACKAGE_kmod-tun \
+            CONFIG_PACKAGE_kmod-inet-diag \
+            CONFIG_PACKAGE_kmod-sched-core \
+            CONFIG_PACKAGE_tc-full \
+            CONFIG_PACKAGE_iptables-nft \
+            CONFIG_PACKAGE_iptables-mod-tproxy \
+            CONFIG_PACKAGE_iptables-mod-socket; do
+            grep -q "^${sym}=y" .config || missing="$missing $sym"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::以下关键配置未生效:${missing}"
+            exit 1
+          fi
+          echo "[OK] 机型: ${DEVICE}，关键配置全部生效，已选包 $(grep -c '^CONFIG_PACKAGE_.*=y' .config) 个"
+
+      - name: 写入版本号（含编译日期）
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          STAMP=$(date +%y%m%d-%H%M)
+          BASE=$(grep -m1 '^CONFIG_VERSION_NUMBER=' .config | cut -d= -f2- | tr -d '"' || true)
+          if [ -z "$BASE" ]; then
+            BASE=$(sed -n 's/^VERSION_NUMBER:=\$(if \$(VERSION_NUMBER),\$(VERSION_NUMBER),\([^)]*\))/\1/p' include/version.mk | head -1)
+          fi
+          [ -n "$BASE" ] || BASE=SNAPSHOT
+          VERSION="${BASE}-oc-${STAMP}"
+          sed -i '/^CONFIG_VERSION_NUMBER=/d; /^CONFIG_VERSION_FILENAMES=/d' .config
+          printf 'CONFIG_VERSION_NUMBER="%s"\nCONFIG_VERSION_FILENAMES=y\n' "$VERSION" >> .config
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "[OK] 固件版本号 = ${VERSION}"
+
+      - name: 下载源码包
+        run: |
+          cd "$BUILD_DIR/repo"
+          make download -j"$(nproc)" || make download -j1 V=s
+
+      - name: 编译固件
+        run: |
+          set -o pipefail
+          cd "$BUILD_DIR/repo"
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: 输出编译信息
+        if: always()
+        run: |
+          cd "$BUILD_DIR/repo"
+          echo "=== df -h ==="; df -h / /mnt || true
+          echo "=== 产物 ==="; find bin/targets/zte/zx279133 -maxdepth 1 -type f -printf '%s\t%p\n' 2>/dev/null | sort -n || true
+
+      - name: 收集产物
+        id: collect
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          OUT="bin/targets/zte/zx279133"
+          ls -lh "$OUT" || true
+          mkdir -p upload
+          shopt -s nullglob
+          files=("$OUT"/*.bin "$OUT"/*.itb)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::未找到固件产物"; exit 1
+          fi
+          cp -v "${files[@]}" upload/
+          ( cd upload && sha256sum * > sha256sums.txt )
+          ls -lh upload
+          echo "date=$(date +%y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
+          echo "time_human=$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M')" >> "$GITHUB_OUTPUT"
+
+      - name: 生成发布说明
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          grep '^CONFIG_PACKAGE_.*=y' .config | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort > upload/packages-${DEVICE}.txt
+          OC_VER=$(grep -m1 '^PKG_VERSION' package/luci-app-openclash/Makefile | cut -d= -f2)
+          {
+            echo "## ZWRT Next + OpenClash 固件 · ${DEVICE}"
+            echo
+            echo "| 项目 | 值 |"
+            echo "|---|---|"
+            echo "| 机型 | \`${DEVICE}\` |"
+            echo "| 分支 | \`fxfall/ZWRT@next\`（\`$(git rev-parse --short HEAD)\`） |"
+            echo "| OpenClash | \`${OC_VER}\`（源码包编入） |"
+            echo "| mihomo 内核 | \`${MIHOMO_EMBEDDED}\` |"
+            echo "| 固件版本 | \`${VERSION}\` |"
+            echo "| 编译时间 | \`${{ steps.collect.outputs.time_human }}\` |"
+            echo "| 触发方式 | 手动触发（run #${GITHUB_RUN_NUMBER}，仓库 ${GITHUB_REPOSITORY}） |"
+            echo
+            echo "### 本固件包含"
+            echo
+            echo "- OpenClash（TUN/fake-ip 混合栈）+ ruby/ruby-enc/ruby-yaml（补齐 Encoding 常量）+ dnsmasq-full(nftset)"
+            echo "- TPROXY 内核模块：kmod-nft-tproxy / kmod-nft-socket / kmod-nf-tproxy / kmod-nf-socket / kmod-ipt-tproxy / kmod-ipt-socket / kmod-tun / kmod-inet-diag / kmod-sched-core"
+            echo "- 用户态工具：tc-full、iptables-nft（iptables 命令）、iptables-mod-tproxy、iptables-mod-socket、ip-full"
+            echo "- DNS 熔断服务：/etc/init.d/openclash-dns-failover + /usr/sbin/openclash-dns-failover.sh（clash 挂掉自动回退 223.5.5.5/119.29.29.29，恢复后切回 127.0.0.1#7874）"
+            echo "- 验收脚本：\`sh /usr/sbin/openclash-check.sh\`"
+            echo "- 上游 next 含下行 FTTR 光口 DTS（fttr0 进 br-lan）"
+            echo
+            echo "### 产物说明"
+            echo
+            for f in upload/*.bin upload/*.itb; do
+              [ -f "$f" ] || continue
+              case "$(basename "$f")" in
+                *squashfs-sysupgrade.bin) echo "- \`$(basename "$f")\`：系统内升级用（sysupgrade，建议保留配置升级以保留 /etc/openclash 订阅与内核）" ;;
+                *initramfs.itb)          echo "- \`$(basename "$f")\`：U-Boot / 救砖用（initramfs）" ;;
+                *)                       echo "- \`$(basename "$f")\`" ;;
+              esac
+            done
+            echo
+            echo "刷机有风险，务必确认机型匹配；刷前先备份配置并保留原厂固件备份。刷完 SSH 执行 \`sh /usr/sbin/openclash-check.sh\` 逐项验收。"
+          } > upload/release-notes.md
+          cat upload/release-notes.md
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZWRT-Next-OpenClash-${DEVICE}-${{ github.run_number }}
+          path: /mnt/wrt/repo/upload/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 创建 Release
+        if: ${{ inputs.release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          make_latest: true
+          tag_name: zte_g7615v2-oc-${{ steps.collect.outputs.date }}
+          name: ZWRT Next + OpenClash · zte_g7615v2 · ${{ steps.collect.outputs.date }}
+          files: /mnt/wrt/repo/upload/*
+          fail_on_unmatched_files: true
+          body_path: /mnt/wrt/repo/upload/release-notes.md
