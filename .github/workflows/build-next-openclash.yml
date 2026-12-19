@@ -1,4 +1,4 @@
-name: Build ZWRT Next G7615V2 (OpenClash)
+                                name: Build ZWRT Next G7615V2 (OpenClash)
 
 # 用法：把本文件放到 lingdao-b/ZWRT 的 .github/workflows/ 下（master 分支），
 # 在 Actions 页面选 “Build ZWRT Next G7615V2 (OpenClash)” -> Run workflow。
